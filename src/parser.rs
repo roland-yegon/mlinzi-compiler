@@ -292,4 +292,143 @@ impl Parser {
 
         Ok(TypeName { name, guard })
     }
+
+    // Look at the token after the current one.
+    fn peek_next(&self) -> &Token {
+        let i = (self.pos + 1).min(self.tokens.len() - 1);
+        &self.tokens[i]
+    }
+
+    fn expect_name(&mut self, what: &str) -> Result<String, String> {
+        let tok = self.advance();
+        match tok.kind {
+            TokenKind::Ident(n) => Ok(n),
+            other => Err(format!(
+                "line {}, col {}: expected {}, found {:?}",
+                tok.line, tok.col, what, other
+            )),
+        }
+    }
+
+    // { statement statement ... }
+    pub fn parse_block(&mut self) -> Result<Vec<Stmt>, String> {
+        self.expect(TokenKind::LBrace, "'{'")?;
+        let mut stmts = Vec::new();
+        while !self.check(&TokenKind::RBrace) {
+            if self.at_end() {
+                let t = self.peek();
+                return Err(format!(
+                    "line {}, col {}: missing '}}' before the end of the file",
+                    t.line, t.col
+                ));
+            }
+            stmts.push(self.parse_stmt()?);
+        }
+        self.expect(TokenKind::RBrace, "'}'")?;
+        Ok(stmts)
+    }
+
+    // The part of an `if` after the word `if`. Handles `else if` chains.
+    fn parse_if_rest(&mut self) -> Result<StmtKind, String> {
+        let cond = self.parse_expr()?;
+        let then_block = self.parse_block()?;
+        let else_block = if self.matches(&TokenKind::Else) {
+            if self.check(&TokenKind::If) {
+                let tok = self.advance();
+                let nested = self.parse_if_rest()?;
+                Some(vec![Stmt {
+                    kind: nested,
+                    line: tok.line,
+                    col: tok.col,
+                }])
+            } else {
+                Some(self.parse_block()?)
+            }
+        } else {
+            None
+        };
+        Ok(StmtKind::If {
+            cond,
+            then_block,
+            else_block,
+        })
+    }
+
+    pub fn parse_stmt(&mut self) -> Result<Stmt, String> {
+        let start = self.peek().clone();
+        let (line, col) = (start.line, start.col);
+
+        let kind = match &start.kind {
+            TokenKind::Fix | TokenKind::Set => {
+                self.advance();
+                let name = self.expect_name("a variable name")?;
+                let ty = if self.matches(&TokenKind::Colon) {
+                    Some(self.parse_type()?)
+                } else {
+                    None
+                };
+                self.expect(TokenKind::Eq, "'=' after the variable name")?;
+                let value = self.parse_expr()?;
+                if start.kind == TokenKind::Fix {
+                    StmtKind::Fix { name, ty, value }
+                } else {
+                    StmtKind::Set { name, ty, value }
+                }
+            }
+            TokenKind::Input => {
+                self.advance();
+                let name = self.expect_name("a variable name")?;
+                self.expect(TokenKind::Colon, "':' and a type after the name")?;
+                let ty = self.parse_type()?;
+                self.expect(TokenKind::LArrow, "'<-' before the prompt")?;
+                let prompt = self.parse_expr()?;
+                StmtKind::Input { name, ty, prompt }
+            }
+            TokenKind::Output => {
+                self.advance();
+                self.expect(TokenKind::LArrow, "'<-' after output")?;
+                let value = self.parse_expr()?;
+                StmtKind::Output { value }
+            }
+            TokenKind::If => {
+                self.advance();
+                self.parse_if_rest()?
+            }
+            TokenKind::While => {
+                self.advance();
+                let cond = self.parse_expr()?;
+                let body = self.parse_block()?;
+                StmtKind::While { cond, body }
+            }
+            TokenKind::Return => {
+                self.advance();
+                let value = if self.check(&TokenKind::RBrace) {
+                    None
+                } else {
+                    Some(self.parse_expr()?)
+                };
+                StmtKind::Return { value }
+            }
+            TokenKind::Ident(_) if self.peek_next().kind == TokenKind::Eq => {
+                let name = self.expect_name("a variable name")?;
+                self.advance(); // the '='
+                let value = self.parse_expr()?;
+                StmtKind::Assign { name, value }
+            }
+            _ => {
+                let expr = self.parse_expr()?;
+                match expr.kind {
+                    ExprKind::Call { .. } => StmtKind::Call(expr),
+                    _ => {
+                        return Err(format!(
+                            "line {}, col {}: this does nothing on its own (only function calls can stand alone)",
+                            line, col
+                        ));
+                    }
+                }
+            }
+        };
+
+        Ok(Stmt { kind, line, col })
+    }
 }
