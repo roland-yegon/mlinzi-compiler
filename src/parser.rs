@@ -242,4 +242,54 @@ impl Parser {
 
         Ok(Expr { kind, line, col })
     }
+
+    // A guard bound: a number (maybe negative), or nothing for an open end.
+    fn parse_bound(&mut self) -> Result<Option<Bound>, String> {
+        if self.check(&TokenKind::DotDot) || self.check(&TokenKind::RBracket) {
+            return Ok(None);
+        }
+        let negative = self.matches(&TokenKind::Minus);
+        let tok = self.advance();
+        match tok.kind {
+            TokenKind::Int(n) => Ok(Some(Bound::Int(if negative { -n } else { n }))),
+            TokenKind::Float(f) => Ok(Some(Bound::Float(if negative { -f } else { f }))),
+            other => Err(format!(
+                "line {}, col {}: expected a number in the guard, found {:?}",
+                tok.line, tok.col, other
+            )),
+        }
+    }
+
+    // A type, with an optional guard: int, int[0..120], text[1..40], float[..1.0]
+    pub fn parse_type(&mut self) -> Result<TypeName, String> {
+        let tok = self.advance();
+        let name = match tok.kind {
+            TokenKind::Ident(n) => n,
+            other => {
+                return Err(format!(
+                    "line {}, col {}: expected a type name, found {:?}",
+                    tok.line, tok.col, other
+                ));
+            }
+        };
+
+        let guard = if self.matches(&TokenKind::LBracket) {
+            let open = self.peek().clone();
+            let low = self.parse_bound()?;
+            self.expect(TokenKind::DotDot, "'..' in the guard")?;
+            let high = self.parse_bound()?;
+            self.expect(TokenKind::RBracket, "']' to close the guard")?;
+            if low.is_none() && high.is_none() {
+                return Err(format!(
+                    "line {}, col {}: a guard needs at least one bound",
+                    open.line, open.col
+                ));
+            }
+            Some(Guard { low, high })
+        } else {
+            None
+        };
+
+        Ok(TypeName { name, guard })
+    }
 }

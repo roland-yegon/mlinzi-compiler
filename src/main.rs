@@ -61,8 +61,8 @@ fn main() {
             }
         };
         let mut parser = Parser::new(tokens);
-        match parser.parse_expr() {
-            Ok(expr) if parser.at_end() => println!("{}  =>  {}", line, show(&expr)),
+        match parser.parse_type() {
+            Ok(ty) if parser.at_end() => println!("{}  =>  {:?}", line, ty),
             Ok(_) => println!("{}  =>  error: unexpected extra tokens", line),
             Err(e) => println!("{}  =>  parse error: {}", line, e),
         }
