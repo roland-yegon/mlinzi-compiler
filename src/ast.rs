@@ -18,6 +18,8 @@ pub struct Guard {
 pub struct TypeName {
     pub name: String,
     pub guard: Option<Guard>,
+    pub line: usize,
+    pub col: usize,
 }
 
 #[derive(Debug, Clone, PartialEq)]

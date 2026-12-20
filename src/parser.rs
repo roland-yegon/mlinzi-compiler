@@ -290,7 +290,12 @@ impl Parser {
             None
         };
 
-        Ok(TypeName { name, guard })
+        Ok(TypeName {
+            name,
+            guard,
+            line: tok.line,
+            col: tok.col,
+        })
     }
 
     // Look at the token after the current one.
