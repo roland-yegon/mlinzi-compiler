@@ -1,6 +1,9 @@
 mod ast;
 mod lexer;
+mod parser;
+
 use lexer::Lexer;
+use parser::Parser;
 
 fn main() {
     let path = match std::env::args().nth(1) {
@@ -19,14 +22,20 @@ fn main() {
         }
     };
 
-    match Lexer::new(&source).tokenize() {
-        Ok(tokens) => {
-            for tok in &tokens {
-                println!("{:?}", tok);
-            }
-        }
+    let tokens = match Lexer::new(&source).tokenize() {
+        Ok(t) => t,
         Err(e) => {
-            eprintln!("error: {}", e);
+            eprintln!("lexer error: {}", e);
+            std::process::exit(1);
+        }
+    };
+
+    // Temporary test: parse a single expression and print the tree.
+    let mut parser = Parser::new(tokens);
+    match parser.parse_expr() {
+        Ok(expr) => println!("{:#?}", expr),
+        Err(e) => {
+            eprintln!("parse error: {}", e);
             std::process::exit(1);
         }
     }
