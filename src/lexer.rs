@@ -174,6 +174,48 @@ impl Lexer {
         }
     }
 
+    // Read a number: whole (42) or decimal (3.14).
+    fn lex_number(&mut self, first: char, line: usize, col: usize) -> Result<TokenKind, String> {
+        let mut text = String::new();
+        text.push(first);
+
+        while let Some(c) = self.peek() {
+            if c.is_ascii_digit() {
+                text.push(c);
+                self.advance();
+            } else {
+                break;
+            }
+        }
+
+        // A '.' only makes it a decimal if a digit follows it.
+        // This keeps `0..120` working as 0, .., 120.
+        let mut is_float = false;
+        if self.peek() == Some('.') && self.peek_next().is_some_and(|c| c.is_ascii_digit()) {
+            is_float = true;
+            text.push('.');
+            self.advance();
+            while let Some(c) = self.peek() {
+                if c.is_ascii_digit() {
+                    text.push(c);
+                    self.advance();
+                } else {
+                    break;
+                }
+            }
+        }
+
+        if is_float {
+            text.parse::<f64>()
+                .map(TokenKind::Float)
+                .map_err(|_| format!("line {}, col {}: bad number '{}'", line, col, text))
+        } else {
+            text.parse::<i64>()
+                .map(TokenKind::Int)
+                .map_err(|_| format!("line {}, col {}: number '{}' is too big", line, col, text))
+        }
+    }
+
     pub fn next_token(&mut self) -> Result<Token, String> {
         self.skip_whitespace_and_comments();
         let line = self.line;
@@ -259,6 +301,7 @@ impl Lexer {
                     ));
                 }
             }
+            c if c.is_ascii_digit() => self.lex_number(c, line, col)?,
             c if c.is_alphabetic() || c == '_' => self.lex_word(c),
             other => {
                 return Err(format!(
