@@ -296,6 +296,7 @@ impl Checker {
                     t.name()
                 ));
             }
+            check_guard(param, arg, &format!("parameter {} of '{}'", i + 1, name))?;
         }
 
         Ok(sig.ret.as_ref().map(|r| r.base))
@@ -374,13 +375,14 @@ impl Checker {
                         guard: None,
                     },
                 };
+                check_guard(&var_ty, value, &format!("the type of '{}'", name))?;
                 self.declare(name, var_ty, mutable);
                 Ok(())
             }
 
             StmtKind::Assign { name, value } => {
-                let (var_base, mutable) = match self.lookup(name) {
-                    Some(v) => (v.ty.base, v.mutable),
+                let (var_ty, mutable) = match self.lookup(name) {
+                    Some(v) => (v.ty.clone(), v.mutable),
                     None => return Err(at(format!("unknown variable '{}'", name))),
                 };
                 if !mutable {
@@ -390,16 +392,17 @@ impl Checker {
                     )));
                 }
                 let value_base = self.expr_type(value)?;
-                if value_base != var_base {
+                if value_base != var_ty.base {
                     return Err(format!(
                         "line {}, col {}: can't put a {} into '{}', which is {}",
                         value.line,
                         value.col,
                         value_base.name(),
                         name,
-                        var_base.name()
+                        var_ty.base.name()
                     ));
                 }
+                check_guard(&var_ty, value, &format!("the type of '{}'", name))?;
                 Ok(())
             }
 
@@ -461,6 +464,7 @@ impl Checker {
                             t.name()
                         ));
                     }
+                    check_guard(ret, v, "the return type of this function")?;
                     Ok(())
                 }
             },
@@ -562,6 +566,106 @@ impl Checker {
 
         Ok(())
     }
+}
+
+// A value known at compile time.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Const {
+    Int(i64),
+    Float(f64),
+    Text(String),
+}
+
+// The compile-time value of an expression, if it's built only from literals.
+pub fn const_value(e: &Expr) -> Option<Const> {
+    match &e.kind {
+        ExprKind::Int(n) => Some(Const::Int(*n)),
+        ExprKind::Float(f) => Some(Const::Float(*f)),
+        ExprKind::Text(s) => Some(Const::Text(s.clone())),
+        ExprKind::Unary {
+            op: UnaryOp::Neg,
+            expr,
+        } => match const_value(expr)? {
+            Const::Int(n) => Some(Const::Int(n.checked_neg()?)),
+            Const::Float(f) => Some(Const::Float(-f)),
+            _ => None,
+        },
+        ExprKind::Binary { op, left, right } => {
+            let l = const_value(left)?;
+            let r = const_value(right)?;
+            match (op, l, r) {
+                (BinaryOp::Add, Const::Int(a), Const::Int(b)) => a.checked_add(b).map(Const::Int),
+                (BinaryOp::Sub, Const::Int(a), Const::Int(b)) => a.checked_sub(b).map(Const::Int),
+                (BinaryOp::Mul, Const::Int(a), Const::Int(b)) => a.checked_mul(b).map(Const::Int),
+                (BinaryOp::Add, Const::Float(a), Const::Float(b)) => Some(Const::Float(a + b)),
+                (BinaryOp::Sub, Const::Float(a), Const::Float(b)) => Some(Const::Float(a - b)),
+                (BinaryOp::Mul, Const::Float(a), Const::Float(b)) => Some(Const::Float(a * b)),
+                (BinaryOp::Concat, Const::Text(a), Const::Text(b)) => Some(Const::Text(a + &b)),
+                _ => None,
+            }
+        }
+        _ => None,
+    }
+}
+
+fn bound_string(b: &Option<Bound>) -> String {
+    match b {
+        None => String::new(),
+        Some(Bound::Int(n)) => n.to_string(),
+        Some(Bound::Float(f)) => format!("{:?}", f),
+    }
+}
+
+// A type written the way you'd write it in source: int[0..120]
+pub fn ty_string(t: &Ty) -> String {
+    match &t.guard {
+        None => t.base.name().to_string(),
+        Some(g) => format!(
+            "{}[{}..{}]",
+            t.base.name(),
+            bound_string(&g.low),
+            bound_string(&g.high)
+        ),
+    }
+}
+
+// If the value is known at compile time, make sure it fits the guard.
+// A value only known at runtime passes here; the generated code will check it.
+fn check_guard(ty: &Ty, e: &Expr, what: &str) -> Result<(), String> {
+    let guard = match &ty.guard {
+        Some(g) => g,
+        None => return Ok(()),
+    };
+    let c = match const_value(e) {
+        Some(c) => c,
+        None => return Ok(()),
+    };
+
+    // For text, the guard is about the length.
+    let value = match &c {
+        Const::Int(n) => *n as f64,
+        Const::Float(f) => *f,
+        Const::Text(s) => s.chars().count() as f64,
+    };
+    let shown = match &c {
+        Const::Int(n) => n.to_string(),
+        Const::Float(f) => format!("{:?}", f),
+        Const::Text(s) => format!("a text of length {}", s.chars().count()),
+    };
+
+    let too_low = guard.low.as_ref().is_some_and(|b| value < bound_value(b));
+    let too_high = guard.high.as_ref().is_some_and(|b| value > bound_value(b));
+    if too_low || too_high {
+        return Err(format!(
+            "line {}, col {}: {} doesn't fit {}, {}",
+            e.line,
+            e.col,
+            shown,
+            ty_string(ty),
+            what
+        ));
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -895,5 +999,55 @@ main {
         assert!(check_program_src(bad).is_err());
         let good = bad.replace("++ total", "++ str(total)");
         assert!(check_program_src(&good).is_ok());
+    }
+
+    #[test]
+    fn guards_on_declarations_and_assignments() {
+        assert!(check_stmts("set age: int[0..120] = 500", None).is_err());
+        assert!(check_stmts("set age: int[0..120] = 120", None).is_ok()); // edge is fine
+        assert!(check_stmts("set age: int[0..120] = -1", None).is_err());
+        assert!(check_stmts("set h: float[0.0..1.0] = 1.5", None).is_err());
+        assert!(check_stmts(r#"fix w: text[1..5] = "toolong""#, None).is_err());
+        assert!(check_stmts(r#"fix w: text[1..5] = "abc""#, None).is_ok());
+        assert!(check_stmts(r#"fix w: text[1..5] = "" "#, None).is_err()); // too short
+        assert!(check_stmts("set a: int[0..10] = 5 * 3", None).is_err()); // folded: 15
+        assert!(check_stmts("set a: int[0..10] = 5 + 3", None).is_ok()); // folded: 8
+        assert!(check_stmts("set k: int[0..10] = 5\nk = 11", None).is_err());
+        assert!(check_stmts("set k: int[0..10] = 5\nk = 10", None).is_ok());
+    }
+
+    #[test]
+    fn guards_on_arguments_and_returns() {
+        let prog = |body: &str| {
+            format!(
+                "fun percent(part: int[0..], whole: int[1..]) -> float[0.0..100.0] {{ return float(part) / float(whole) * 100.0 }}\nmain {{ {} }}",
+                body
+            )
+        };
+        assert!(check_program_src(&prog("output <- str(percent(3, 0))")).is_err());
+        assert!(check_program_src(&prog("output <- str(percent(-1, 4))")).is_err());
+        assert!(check_program_src(&prog("output <- str(percent(3, 4))")).is_ok());
+
+        assert!(check_program_src("fun f() -> int[0..9] { return 10 }\nmain { }").is_err());
+        assert!(check_program_src("fun f() -> int[0..9] { return 9 }\nmain { }").is_ok());
+    }
+
+    #[test]
+    fn unknown_values_are_left_for_runtime() {
+        // n is only known at runtime, so the compiler can't reject these.
+        assert!(check_stmts("set a: int[0..10] = n", None).is_ok());
+        assert!(check_stmts("set a: int[0..10] = 5\na = n * 100", None).is_ok());
+    }
+
+    // Prints the messages so you can judge them: cargo test show_guard_messages -- --nocapture
+    #[test]
+    fn show_guard_messages() {
+        for src in [
+            "set age: int[0..120] = 500",
+            "set h: float[0.0..1.0] = 1.5",
+            "fix w: text[1..5] = \"toolong\"",
+        ] {
+            println!("{}  =>  {}", src, check_stmts(src, None).unwrap_err());
+        }
     }
 }

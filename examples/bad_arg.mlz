@@ -1,0 +1,7 @@
+fun percent(part: int[0..], whole: int[1..]) -> float[0.0..100.0] {
+    return float(part) / float(whole) * 100.0
+}
+
+main {
+    output <- str(percent(3, 0))
+}
