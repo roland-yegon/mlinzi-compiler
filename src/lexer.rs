@@ -350,4 +350,18 @@ impl Lexer {
 
         Ok(Token { kind, line, col })
     }
+
+    // Run the lexer over the whole source and collect every token.
+    pub fn tokenize(&mut self) -> Result<Vec<Token>, String> {
+        let mut tokens = Vec::new();
+        loop {
+            let tok = self.next_token()?;
+            let done = tok.kind == TokenKind::Eof;
+            tokens.push(tok);
+            if done {
+                break;
+            }
+        }
+        Ok(tokens)
+    }
 }

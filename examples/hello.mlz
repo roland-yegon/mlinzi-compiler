@@ -1,0 +1,12 @@
+fun add(a: int[0..], b: int[0..]) -> int[0..] {
+    return a + b
+}
+
+main {
+    input num1: int[0..] <- "Enter first number "
+
+    fix num2: int[0..] = 3
+    set total = add(num1, num2)
+
+    output <- "Total: " ++ total
+}
