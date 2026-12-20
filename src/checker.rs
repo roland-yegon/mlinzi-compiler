@@ -475,6 +475,95 @@ impl Checker {
     }
 }
 
+// Does this list of statements always end in a return?
+// (A `while` never counts, since its body might not run.)
+fn always_returns(stmts: &[Stmt]) -> bool {
+    match stmts.last() {
+        Some(Stmt {
+            kind: StmtKind::Return { .. },
+            ..
+        }) => true,
+        Some(Stmt {
+            kind:
+                StmtKind::If {
+                    then_block,
+                    else_block: Some(eb),
+                    ..
+                },
+            ..
+        }) => always_returns(then_block) && always_returns(eb),
+        _ => false,
+    }
+}
+
+impl Checker {
+    pub fn check_program(&mut self, prog: &Program) -> Result<(), String> {
+        // 1. Register every signature first, so call order doesn't matter.
+        for f in &prog.functions {
+            let at = |msg: String| format!("line {}, col {}: {}", f.line, f.col, msg);
+
+            if matches!(f.name.as_str(), "int" | "float" | "str") {
+                return Err(at(format!(
+                    "'{}' is a built-in conversion and can't be redefined",
+                    f.name
+                )));
+            }
+            if self.functions.contains_key(&f.name) {
+                return Err(at(format!("function '{}' is defined twice", f.name)));
+            }
+
+            let mut params = Vec::new();
+            for (i, param) in f.params.iter().enumerate() {
+                if f.params[..i].iter().any(|q| q.name == param.name) {
+                    return Err(at(format!("parameter '{}' appears twice", param.name)));
+                }
+                params.push(resolve_type(&param.ty)?);
+            }
+            let ret = match &f.ret {
+                Some(t) => Some(resolve_type(t)?),
+                None => None,
+            };
+            self.add_function(&f.name, FuncSig { params, ret });
+        }
+
+        // 2. Globals, in the order they're written.
+        for g in &prog.globals {
+            self.check_stmt(g)?;
+        }
+
+        // 3. Function bodies.
+        for f in &prog.functions {
+            let sig = self.functions.get(&f.name).cloned().unwrap();
+            self.set_return(sig.ret.clone());
+
+            self.push_scope();
+            for (param, ty) in f.params.iter().zip(&sig.params) {
+                self.declare(&param.name, ty.clone(), false); // parameters are locked
+            }
+            for st in &f.body {
+                self.check_stmt(st)?;
+            }
+            self.pop_scope();
+
+            if sig.ret.is_some() && !always_returns(&f.body) {
+                return Err(format!(
+                    "line {}, col {}: function '{}' must return a value on every path",
+                    f.line, f.col, f.name
+                ));
+            }
+        }
+
+        // 4. main is required, and it returns nothing.
+        self.set_return(None);
+        match &prog.main {
+            Some(body) => self.check_block(body)?,
+            None => return Err("the program needs a main { } block".to_string()),
+        }
+
+        Ok(())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -714,5 +803,97 @@ mod tests {
         assert!(check_stmts(r#"hello("hi")"#, None).is_ok()); // void call is fine alone
         assert!(check_stmts("add(1, 2)", None).is_ok()); // result is simply ignored
         assert!(check_stmts("hello(5)", None).is_err());
+    }
+
+    fn check_program_src(src: &str) -> Result<(), String> {
+        let tokens = Lexer::new(src).tokenize()?;
+        let program = Parser::new(tokens).parse_program()?;
+        Checker::new().check_program(&program)
+    }
+
+    #[test]
+    fn good_program() {
+        let src = r#"
+fix pi = 3.14159
+
+fun percent(part: int[0..], whole: int[1..]) -> float[0.0..100.0] {
+    return float(part) / float(whole) * 100.0
+}
+
+fun greet(name: text) {
+    output <- "Hello, " ++ name
+}
+
+main {
+    input got: int[0..] <- "Questions right? "
+    input total: int[1..] <- "Out of? "
+    greet("friend")
+    output <- "Score: " ++ str(percent(got, total)) ++ "%"
+}
+"#;
+        assert!(check_program_src(src).is_ok());
+    }
+
+    #[test]
+    fn call_before_definition() {
+        let src = "main { output <- str(double(4)) }\nfun double(n: int) -> int { return n * 2 }";
+        assert!(check_program_src(src).is_ok());
+    }
+
+    #[test]
+    fn needs_main() {
+        assert!(check_program_src("fun f() { }").is_err());
+    }
+
+    #[test]
+    fn bad_function_definitions() {
+        let twice = "fun f() { }\nfun f() { }\nmain { }";
+        assert!(check_program_src(twice).is_err());
+        let builtin = "fun str(a: int) -> text { return \"x\" }\nmain { }";
+        assert!(check_program_src(builtin).is_err());
+        let dup_param = "fun f(a: int, a: int) { }\nmain { }";
+        assert!(check_program_src(dup_param).is_err());
+    }
+
+    #[test]
+    fn parameters_are_locked_and_scoped() {
+        assert!(check_program_src("fun f(a: int) { a = 2 }\nmain { }").is_err());
+        assert!(check_program_src("fun f(a: int) { fix a = 1 }\nmain { }").is_err());
+    }
+
+    #[test]
+    fn return_on_every_path() {
+        let missing = "fun f(a: int) -> int { if a > 1 { return 1 } }\nmain { }";
+        assert!(check_program_src(missing).is_err());
+        let both = "fun f(a: int) -> int { if a > 1 { return 1 } else { return 2 } }\nmain { }";
+        assert!(check_program_src(both).is_ok());
+        let plain = "fun f(a: int) -> int { return a }\nmain { }";
+        assert!(check_program_src(plain).is_ok());
+    }
+
+    #[test]
+    fn globals_visible_in_functions() {
+        let src = "set counter = 0\nfun bump() { counter = counter + 1 }\nmain { bump() }";
+        assert!(check_program_src(src).is_ok());
+    }
+
+    #[test]
+    fn main_cannot_return_a_value() {
+        assert!(check_program_src("main { return 1 }").is_err());
+    }
+
+    #[test]
+    fn hello_needs_str() {
+        let bad = r#"
+fun add(a: int[0..], b: int[0..]) -> int[0..] { return a + b }
+main {
+    input num1: int[0..] <- "First? "
+    fix num2: int[0..] = 3
+    set total = add(num1, num2)
+    output <- "Total: " ++ total
+}"#;
+        assert!(check_program_src(bad).is_err());
+        let good = bad.replace("++ total", "++ str(total)");
+        assert!(check_program_src(&good).is_ok());
     }
 }
