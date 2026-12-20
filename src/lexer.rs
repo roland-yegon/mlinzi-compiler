@@ -216,6 +216,42 @@ impl Lexer {
         }
     }
 
+    // Read a text literal. The opening quote has already been consumed.
+    fn lex_text(&mut self, line: usize, col: usize) -> Result<TokenKind, String> {
+        let mut text = String::new();
+        loop {
+            match self.advance() {
+                None | Some('\n') => {
+                    return Err(format!(
+                        "line {}, col {}: text starting here is never closed",
+                        line, col
+                    ));
+                }
+                Some('"') => break,
+                Some('\\') => match self.advance() {
+                    Some('n') => text.push('\n'),
+                    Some('t') => text.push('\t'),
+                    Some('"') => text.push('"'),
+                    Some('\\') => text.push('\\'),
+                    Some(other) => {
+                        return Err(format!(
+                            "line {}, col {}: unknown escape '\\{}' in text",
+                            line, col, other
+                        ));
+                    }
+                    None => {
+                        return Err(format!(
+                            "line {}, col {}: text starting here is never closed",
+                            line, col
+                        ));
+                    }
+                },
+                Some(c) => text.push(c),
+            }
+        }
+        Ok(TokenKind::Text(text))
+    }
+
     pub fn next_token(&mut self) -> Result<Token, String> {
         self.skip_whitespace_and_comments();
         let line = self.line;
@@ -301,6 +337,7 @@ impl Lexer {
                     ));
                 }
             }
+            '"' => self.lex_text(line, col)?,
             c if c.is_ascii_digit() => self.lex_number(c, line, col)?,
             c if c.is_alphabetic() || c == '_' => self.lex_word(c),
             other => {
