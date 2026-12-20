@@ -57,15 +57,15 @@ impl Parser {
     }
 
     fn binary(op: BinaryOp, left: Expr, right: Expr, at: &Token) -> Expr {
-        Expr {
-            kind: ExprKind::Binary {
+        Expr::new(
+            ExprKind::Binary {
                 op,
                 left: Box::new(left),
                 right: Box::new(right),
             },
-            line: at.line,
-            col: at.col,
-        }
+            at.line,
+            at.col,
+        )
     }
 
     // Loosest level: `or`
@@ -93,14 +93,14 @@ impl Parser {
         if self.check(&TokenKind::Not) {
             let tok = self.advance();
             let inner = self.parse_not()?;
-            return Ok(Expr {
-                kind: ExprKind::Unary {
+            return Ok(Expr::new(
+                ExprKind::Unary {
                     op: UnaryOp::Not,
                     expr: Box::new(inner),
                 },
-                line: tok.line,
-                col: tok.col,
-            });
+                tok.line,
+                tok.col,
+            ));
         }
         self.parse_comparison()
     }
@@ -127,14 +127,14 @@ impl Parser {
             Ok(first)
         } else {
             let (line, col) = (first.line, first.col);
-            Ok(Expr {
-                kind: ExprKind::Compare {
+            Ok(Expr::new(
+                ExprKind::Compare {
                     first: Box::new(first),
                     rest,
                 },
                 line,
                 col,
-            })
+            ))
         }
     }
 
@@ -175,14 +175,14 @@ impl Parser {
         if self.check(&TokenKind::Minus) {
             let tok = self.advance();
             let inner = self.parse_unary()?;
-            return Ok(Expr {
-                kind: ExprKind::Unary {
+            return Ok(Expr::new(
+                ExprKind::Unary {
                     op: UnaryOp::Neg,
                     expr: Box::new(inner),
                 },
-                line: tok.line,
-                col: tok.col,
-            });
+                tok.line,
+                tok.col,
+            ));
         }
         self.parse_power()
     }
@@ -240,7 +240,7 @@ impl Parser {
             }
         };
 
-        Ok(Expr { kind, line, col })
+        Ok(Expr::new(kind, line, col))
     }
 
     // A guard bound: a number (maybe negative), or nothing for an open end.

@@ -1,5 +1,8 @@
 // The AST: the tree the parser builds from tokens.
 
+use crate::checker::Base;
+use std::cell::Cell;
+
 // A guard's bounds, like the 0 and 120 in int[0..120]. Either side can be open.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Bound {
@@ -58,6 +61,19 @@ pub struct Expr {
     pub kind: ExprKind,
     pub line: usize,
     pub col: usize,
+    // Filled in by the checker. The code generator reads it.
+    pub base: Cell<Option<Base>>,
+}
+
+impl Expr {
+    pub fn new(kind: ExprKind, line: usize, col: usize) -> Expr {
+        Expr {
+            kind,
+            line,
+            col,
+            base: Cell::new(None),
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]

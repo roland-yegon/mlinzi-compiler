@@ -153,8 +153,16 @@ impl Checker {
         self.scopes.iter().rev().find_map(|s| s.get(name))
     }
 
-    // The base type of an expression, or a helpful error.
+    // Works out the type of an expression and records it on the node,
+    // so the code generator can read it later.
     pub fn expr_type(&self, e: &Expr) -> Result<Base, String> {
+        let b = self.expr_type_inner(e)?;
+        e.base.set(Some(b));
+        Ok(b)
+    }
+
+    // The base type of an expression, or a helpful error.
+    fn expr_type_inner(&self, e: &Expr) -> Result<Base, String> {
         let at = |msg: String| format!("line {}, col {}: {}", e.line, e.col, msg);
 
         match &e.kind {
@@ -1048,6 +1056,20 @@ main {
             "fix w: text[1..5] = \"toolong\"",
         ] {
             println!("{}  =>  {}", src, check_stmts(src, None).unwrap_err());
+        }
+    }
+
+    #[test]
+    fn types_are_recorded_on_the_tree() {
+        let tokens = Lexer::new("float(n) / x").tokenize().unwrap();
+        let expr = Parser::new(tokens).parse_expr().unwrap();
+        assert_eq!(expr.base.get(), None); // nothing is known before checking
+        test_checker().expr_type(&expr).unwrap();
+        assert_eq!(expr.base.get(), Some(Base::Float));
+        if let ExprKind::Binary { left, .. } = &expr.kind {
+            assert_eq!(left.base.get(), Some(Base::Float)); // the float(n) part
+        } else {
+            panic!("expected a binary expression");
         }
     }
 }
