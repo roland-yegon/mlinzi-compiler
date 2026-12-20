@@ -125,6 +125,8 @@ pub struct FuncSig {
 pub struct Checker {
     scopes: Vec<HashMap<String, VarInfo>>,
     functions: HashMap<String, FuncSig>,
+    // What `return` must give back in the function being checked (None = nothing).
+    current_ret: Option<Ty>,
 }
 
 impl Checker {
@@ -132,6 +134,7 @@ impl Checker {
         Checker {
             scopes: vec![HashMap::new()],
             functions: HashMap::new(),
+            current_ret: None,
         }
     }
 
@@ -299,6 +302,179 @@ impl Checker {
     }
 }
 
+impl Checker {
+    pub fn set_return(&mut self, ret: Option<Ty>) {
+        self.current_ret = ret;
+    }
+
+    fn push_scope(&mut self) {
+        self.scopes.push(HashMap::new());
+    }
+
+    fn pop_scope(&mut self) {
+        self.scopes.pop();
+    }
+
+    fn declared_here(&self, name: &str) -> bool {
+        self.scopes.last().is_some_and(|s| s.contains_key(name))
+    }
+
+    fn expect_bool(&self, cond: &Expr, what: &str) -> Result<(), String> {
+        let t = self.expr_type(cond)?;
+        if t != Base::Bool {
+            return Err(format!(
+                "line {}, col {}: the condition of '{}' must be a bool, found {}",
+                cond.line,
+                cond.col,
+                what,
+                t.name()
+            ));
+        }
+        Ok(())
+    }
+
+    // A block gets its own scope: names declared inside vanish at the closing brace.
+    pub fn check_block(&mut self, stmts: &[Stmt]) -> Result<(), String> {
+        self.push_scope();
+        for s in stmts {
+            self.check_stmt(s)?;
+        }
+        self.pop_scope();
+        Ok(())
+    }
+
+    pub fn check_stmt(&mut self, s: &Stmt) -> Result<(), String> {
+        let at = |msg: String| format!("line {}, col {}: {}", s.line, s.col, msg);
+
+        match &s.kind {
+            StmtKind::Fix { name, ty, value } | StmtKind::Set { name, ty, value } => {
+                let mutable = matches!(s.kind, StmtKind::Set { .. });
+                if self.declared_here(name) {
+                    return Err(at(format!("'{}' is already declared in this scope", name)));
+                }
+                // Check the value first, so `set x = x + 1` can't see its own new `x`.
+                let value_base = self.expr_type(value)?;
+                let var_ty = match ty {
+                    Some(t) => {
+                        let declared = resolve_type(t)?;
+                        if declared.base != value_base {
+                            return Err(format!(
+                                "line {}, col {}: '{}' is declared as {} but the value is {}",
+                                value.line,
+                                value.col,
+                                name,
+                                declared.base.name(),
+                                value_base.name()
+                            ));
+                        }
+                        declared
+                    }
+                    None => Ty {
+                        base: value_base,
+                        guard: None,
+                    },
+                };
+                self.declare(name, var_ty, mutable);
+                Ok(())
+            }
+
+            StmtKind::Assign { name, value } => {
+                let (var_base, mutable) = match self.lookup(name) {
+                    Some(v) => (v.ty.base, v.mutable),
+                    None => return Err(at(format!("unknown variable '{}'", name))),
+                };
+                if !mutable {
+                    return Err(at(format!(
+                        "'{}' is locked, it can't be reassigned (declare it with set to allow that)",
+                        name
+                    )));
+                }
+                let value_base = self.expr_type(value)?;
+                if value_base != var_base {
+                    return Err(format!(
+                        "line {}, col {}: can't put a {} into '{}', which is {}",
+                        value.line,
+                        value.col,
+                        value_base.name(),
+                        name,
+                        var_base.name()
+                    ));
+                }
+                Ok(())
+            }
+
+            StmtKind::Input { name, ty, prompt } => {
+                if self.declared_here(name) {
+                    return Err(at(format!("'{}' is already declared in this scope", name)));
+                }
+                let declared = resolve_type(ty)?;
+                let pt = self.expr_type(prompt)?;
+                if pt != Base::Text {
+                    return Err(format!(
+                        "line {}, col {}: the prompt must be text, found {}",
+                        prompt.line,
+                        prompt.col,
+                        pt.name()
+                    ));
+                }
+                self.declare(name, declared, false);
+                Ok(())
+            }
+
+            StmtKind::Output { value } => {
+                self.expr_type(value)?;
+                Ok(())
+            }
+
+            StmtKind::If {
+                cond,
+                then_block,
+                else_block,
+            } => {
+                self.expect_bool(cond, "if")?;
+                self.check_block(then_block)?;
+                if let Some(eb) = else_block {
+                    self.check_block(eb)?;
+                }
+                Ok(())
+            }
+
+            StmtKind::While { cond, body } => {
+                self.expect_bool(cond, "while")?;
+                self.check_block(body)
+            }
+
+            StmtKind::Return { value } => match (&self.current_ret, value) {
+                (None, None) => Ok(()),
+                (None, Some(_)) => Err(at(
+                    "this function returns nothing, so 'return' can't have a value".to_string(),
+                )),
+                (Some(_), None) => Err(at("this function must return a value".to_string())),
+                (Some(ret), Some(v)) => {
+                    let t = self.expr_type(v)?;
+                    if t != ret.base {
+                        return Err(format!(
+                            "line {}, col {}: this function returns {}, but this value is {}",
+                            v.line,
+                            v.col,
+                            ret.base.name(),
+                            t.name()
+                        ));
+                    }
+                    Ok(())
+                }
+            },
+
+            StmtKind::Call(expr) => {
+                if let ExprKind::Call { name, args } = &expr.kind {
+                    self.call_type(name, args, expr)?;
+                }
+                Ok(())
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -463,5 +639,80 @@ mod tests {
         ] {
             println!("{:<12} =>  {}", src, type_of(src).unwrap_err());
         }
+    }
+
+    // Parse and check a list of statements, one after another.
+    fn check_stmts(src: &str, ret: Option<Ty>) -> Result<(), String> {
+        let tokens = Lexer::new(src).tokenize()?;
+        let mut parser = Parser::new(tokens);
+        let mut c = test_checker();
+        c.set_return(ret);
+        while !parser.at_end() {
+            let stmt = parser.parse_stmt()?;
+            c.check_stmt(&stmt)?;
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn declarations() {
+        assert!(check_stmts("fix a = 5\nset b: float = 2.5\nset c: int[0..9] = 3", None).is_ok());
+        assert!(check_stmts("fix a = 5\nfix a = 6", None).is_err()); // declared twice
+        assert!(check_stmts("set b: float = 5", None).is_err()); // int into float
+        assert!(check_stmts("set t: nonsense = 5", None).is_err()); // unknown type
+        assert!(check_stmts("set y = y + 1", None).is_err()); // y doesn't exist yet
+    }
+
+    #[test]
+    fn assignment_rules() {
+        assert!(check_stmts("n = n + 1", None).is_ok());
+        assert!(check_stmts("set k = 1\nk = 2", None).is_ok());
+        assert!(check_stmts("fix k = 1\nk = 2", None).is_err()); // fix is locked
+        assert!(check_stmts(r#"n = "hi""#, None).is_err()); // wrong type
+        assert!(check_stmts("ghost = 1", None).is_err()); // unknown variable
+    }
+
+    #[test]
+    fn input_and_output() {
+        assert!(
+            check_stmts(
+                "input age: int[0..120] <- \"Age? \"\noutput <- \"Age: \" ++ str(age)",
+                None
+            )
+            .is_ok()
+        );
+        assert!(check_stmts("input a: int <- 5", None).is_err()); // prompt must be text
+        assert!(check_stmts(r#"output <- "Total: " ++ n"#, None).is_err()); // forgot str()
+        assert!(check_stmts("output <- n", None).is_ok());
+        assert!(check_stmts("input a: int <- \"A? \"\na = 3", None).is_err()); // input is locked
+    }
+
+    #[test]
+    fn control_flow() {
+        assert!(check_stmts("if n > 1 { output <- n } else { output <- s }", None).is_ok());
+        assert!(check_stmts("if n { output <- n }", None).is_err()); // not a bool
+        assert!(check_stmts("while ok { n = n + 1 }", None).is_ok());
+        // a name declared inside a block is gone after it
+        assert!(check_stmts("if ok { fix inner = 1 }\noutput <- inner", None).is_err());
+    }
+
+    #[test]
+    fn return_rules() {
+        let int_ret = Some(Ty {
+            base: Base::Int,
+            guard: None,
+        });
+        assert!(check_stmts("if ok { return n }", int_ret.clone()).is_ok());
+        assert!(check_stmts("if ok { return }", int_ret.clone()).is_err()); // must give a value
+        assert!(check_stmts(r#"if ok { return "a" }"#, int_ret).is_err()); // wrong type
+        assert!(check_stmts("if ok { return }", None).is_ok());
+        assert!(check_stmts("if ok { return 1 }", None).is_err()); // returns nothing
+    }
+
+    #[test]
+    fn call_statements() {
+        assert!(check_stmts(r#"hello("hi")"#, None).is_ok()); // void call is fine alone
+        assert!(check_stmts("add(1, 2)", None).is_ok()); // result is simply ignored
+        assert!(check_stmts("hello(5)", None).is_err());
     }
 }
