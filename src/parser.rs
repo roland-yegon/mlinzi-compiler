@@ -431,4 +431,78 @@ impl Parser {
 
         Ok(Stmt { kind, line, col })
     }
+
+    // fun name(a: type, b: type) -> type { ... }
+    fn parse_function(&mut self) -> Result<Function, String> {
+        let start = self.expect(TokenKind::Fun, "'fun'")?;
+        let name = self.expect_name("a function name")?;
+        self.expect(TokenKind::LParen, "'(' after the function name")?;
+
+        let mut params = Vec::new();
+        if !self.check(&TokenKind::RParen) {
+            loop {
+                let pname = self.expect_name("a parameter name")?;
+                self.expect(TokenKind::Colon, "':' and a type after the parameter name")?;
+                let ty = self.parse_type()?;
+                params.push(Param { name: pname, ty });
+                if !self.matches(&TokenKind::Comma) {
+                    break;
+                }
+            }
+        }
+        self.expect(TokenKind::RParen, "')' after the parameters")?;
+
+        let ret = if self.matches(&TokenKind::Arrow) {
+            Some(self.parse_type()?)
+        } else {
+            None
+        };
+
+        let body = self.parse_block()?;
+        Ok(Function {
+            name,
+            params,
+            ret,
+            body,
+            line: start.line,
+            col: start.col,
+        })
+    }
+
+    // The whole file: globals, functions, and the main block.
+    pub fn parse_program(&mut self) -> Result<Program, String> {
+        let mut globals = Vec::new();
+        let mut functions = Vec::new();
+        let mut main = None;
+
+        while !self.at_end() {
+            let tok = self.peek().clone();
+            match tok.kind {
+                TokenKind::Fix | TokenKind::Set => globals.push(self.parse_stmt()?),
+                TokenKind::Fun => functions.push(self.parse_function()?),
+                TokenKind::Main => {
+                    self.advance();
+                    if main.is_some() {
+                        return Err(format!(
+                            "line {}, col {}: there can only be one main block",
+                            tok.line, tok.col
+                        ));
+                    }
+                    main = Some(self.parse_block()?);
+                }
+                other => {
+                    return Err(format!(
+                        "line {}, col {}: expected 'fun', 'main', 'fix' or 'set' at the top level, found {:?}",
+                        tok.line, tok.col, other
+                    ));
+                }
+            }
+        }
+
+        Ok(Program {
+            globals,
+            functions,
+            main,
+        })
+    }
 }

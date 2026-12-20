@@ -126,15 +126,40 @@ fn main() {
         }
     };
 
-    // Temporary test: parse the file as a plain list of statements.
     let mut parser = Parser::new(tokens);
-    while !parser.at_end() {
-        match parser.parse_stmt() {
-            Ok(stmt) => println!("{}", show_stmt(&stmt, 0)),
-            Err(e) => {
-                eprintln!("parse error: {}", e);
-                std::process::exit(1);
+    match parser.parse_program() {
+        Ok(program) => {
+            for g in &program.globals {
+                println!("{}", show_stmt(g, 0));
             }
+            for f in &program.functions {
+                let params: Vec<String> = f
+                    .params
+                    .iter()
+                    .map(|p| format!("{}: {}", p.name, show_type(&p.ty)))
+                    .collect();
+                let ret = match &f.ret {
+                    Some(t) => format!(" -> {}", show_type(t)),
+                    None => String::new(),
+                };
+                println!("fun {}({}){}", f.name, params.join(", "), ret);
+                for st in &f.body {
+                    println!("{}", show_stmt(st, 1));
+                }
+            }
+            match &program.main {
+                Some(body) => {
+                    println!("main");
+                    for st in body {
+                        println!("{}", show_stmt(st, 1));
+                    }
+                }
+                None => println!("(no main block)"),
+            }
+        }
+        Err(e) => {
+            eprintln!("parse error: {}", e);
+            std::process::exit(1);
         }
     }
 }

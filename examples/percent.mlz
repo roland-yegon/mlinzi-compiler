@@ -1,0 +1,11 @@
+fix pi = 3.14159
+
+fun percent(part: int[0..], whole: int[1..]) -> float[0.0..100.0] {
+    return float(part) / float(whole) * 100.0
+}
+
+main {
+    input got: int[0..] <- "Questions right? "
+    input total: int[1..] <- "Out of? "
+    output <- "Score: " ++ str(percent(got, total)) ++ "%"
+}
