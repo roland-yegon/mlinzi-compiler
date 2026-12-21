@@ -7,6 +7,12 @@ use std::collections::HashMap;
 pub struct CGen {
     functions: HashMap<String, FuncSig>,
     tmp: usize,
+    // Types of the variables currently in scope (the guards matter for assignments).
+    scopes: Vec<HashMap<String, Ty>>,
+    // What we're generating code for right now.
+    ret: Option<Ty>,
+    in_main: bool,
+    fname: String,
 }
 
 fn c_type(b: Base) -> &'static str {
@@ -30,11 +36,13 @@ pub fn func_name(n: &str) -> String {
 // A C string literal holding the given text.
 pub fn c_string(s: &str) -> String {
     let mut out = String::from("\"");
+    let mut prev_q = false;
     for ch in s.chars() {
         match ch {
             '\\' => out.push_str("\\\\"),
             '"' => out.push_str("\\\""),
-            '?' => out.push_str("\\?"),
+            // Two '?' in a row can form a C trigraph, so break up the pair.
+            '?' if prev_q => out.push_str("\\?"),
             '\n' => out.push_str("\\n"),
             '\t' => out.push_str("\\t"),
             '\r' => out.push_str("\\r"),
@@ -43,6 +51,7 @@ pub fn c_string(s: &str) -> String {
             }
             c => out.push(c),
         }
+        prev_q = ch == '?';
     }
     out.push('"');
     out
@@ -89,7 +98,14 @@ impl CGen {
             let ret = f.ret.as_ref().map(|t| resolve_type(t).unwrap());
             functions.insert(f.name.clone(), FuncSig { params, ret });
         }
-        CGen { functions, tmp: 0 }
+        CGen {
+            functions,
+            tmp: 0,
+            scopes: vec![HashMap::new()],
+            ret: None,
+            in_main: false,
+            fname: String::new(),
+        }
     }
 
     fn tmp(&mut self) -> String {
@@ -339,6 +355,188 @@ impl CGen {
     }
 }
 
+fn emit(out: &mut String, depth: usize, text: &str) {
+    for _ in 0..depth {
+        out.push_str("    ");
+    }
+    out.push_str(text);
+    out.push('\n');
+}
+
+impl CGen {
+    fn push_scope(&mut self) {
+        self.scopes.push(HashMap::new());
+    }
+
+    fn pop_scope(&mut self) {
+        self.scopes.pop();
+    }
+
+    fn declare(&mut self, name: &str, ty: Ty) {
+        self.scopes.last_mut().unwrap().insert(name.to_string(), ty);
+    }
+
+    fn lookup(&self, name: &str) -> Option<Ty> {
+        self.scopes.iter().rev().find_map(|s| s.get(name)).cloned()
+    }
+
+    // The type of a variable being declared: the written type, or the value's own type.
+    fn var_type(ty: &Option<TypeName>, value: &Expr) -> Ty {
+        match ty {
+            Some(t) => resolve_type(t).unwrap(),
+            None => Ty {
+                base: value.base.get().unwrap(),
+                guard: None,
+            },
+        }
+    }
+
+    // A block of statements. It gets its own scope, just like the C braces around it.
+    pub fn block(&mut self, stmts: &[Stmt], depth: usize, out: &mut String) {
+        self.push_scope();
+        for s in stmts {
+            self.stmt(s, depth, out);
+        }
+        self.pop_scope();
+    }
+
+    pub fn stmt(&mut self, s: &Stmt, depth: usize, out: &mut String) {
+        match &s.kind {
+            StmtKind::Fix { name, ty, value } | StmtKind::Set { name, ty, value } => {
+                let is_fix = matches!(s.kind, StmtKind::Fix { .. });
+                let var_ty = CGen::var_type(ty, value);
+                let code = self.expr(value);
+                let what = format!("the type of '{}'", name);
+                let code = self.guard_wrap(&var_ty, code, value, &what);
+                let qual = if is_fix { "const " } else { "" };
+                emit(
+                    out,
+                    depth,
+                    &format!(
+                        "{}{} {} = {};",
+                        qual,
+                        c_type(var_ty.base),
+                        var_name(name),
+                        code
+                    ),
+                );
+                self.declare(name, var_ty);
+            }
+
+            StmtKind::Assign { name, value } => {
+                let var_ty = self.lookup(name).unwrap();
+                let code = self.expr(value);
+                let what = format!("the type of '{}'", name);
+                let code = self.guard_wrap(&var_ty, code, value, &what);
+                emit(out, depth, &format!("{} = {};", var_name(name), code));
+            }
+
+            StmtKind::Input { name, ty, prompt } => {
+                let var_ty = resolve_type(ty).unwrap();
+                let prompt_code = self.expr(prompt);
+                let tystr = c_string(&ty_string(&var_ty));
+                let (low, high) = match &var_ty.guard {
+                    Some(g) => (g.low.clone(), g.high.clone()),
+                    None => (None, None),
+                };
+                let call = match var_ty.base {
+                    Base::Int => format!(
+                        "mz_input_int({}, {}, {}, {})",
+                        prompt_code,
+                        int_bound(&low, "INT64_MIN"),
+                        int_bound(&high, "INT64_MAX"),
+                        tystr
+                    ),
+                    Base::Float => format!(
+                        "mz_input_float({}, {}, {}, {})",
+                        prompt_code,
+                        float_bound(&low, "-INFINITY"),
+                        float_bound(&high, "INFINITY"),
+                        tystr
+                    ),
+                    Base::Text => format!(
+                        "mz_input_text({}, {}, {}, {})",
+                        prompt_code,
+                        int_bound(&low, "INT64_MIN"),
+                        int_bound(&high, "INT64_MAX"),
+                        tystr
+                    ),
+                    Base::Bool => format!("mz_input_bool({})", prompt_code),
+                };
+                emit(
+                    out,
+                    depth,
+                    &format!(
+                        "const {} {} = {};",
+                        c_type(var_ty.base),
+                        var_name(name),
+                        call
+                    ),
+                );
+                self.declare(name, var_ty);
+            }
+
+            StmtKind::Output { value } => {
+                let code = self.expr(value);
+                let text = match value.base.get().unwrap() {
+                    Base::Int => format!("mz_str_int({})", code),
+                    Base::Float => format!("mz_str_float({})", code),
+                    Base::Bool => format!("mz_str_bool({})", code),
+                    Base::Text => code,
+                };
+                emit(out, depth, &format!("mz_print({});", text));
+            }
+
+            StmtKind::If {
+                cond,
+                then_block,
+                else_block,
+            } => {
+                let c = self.expr(cond);
+                emit(out, depth, &format!("if ({}) {{", c));
+                self.block(then_block, depth + 1, out);
+                match else_block {
+                    Some(eb) => {
+                        emit(out, depth, "} else {");
+                        self.block(eb, depth + 1, out);
+                        emit(out, depth, "}");
+                    }
+                    None => emit(out, depth, "}"),
+                }
+            }
+
+            StmtKind::While { cond, body } => {
+                let c = self.expr(cond);
+                emit(out, depth, &format!("while ({}) {{", c));
+                self.block(body, depth + 1, out);
+                emit(out, depth, "}");
+            }
+
+            StmtKind::Return { value } => match value {
+                Some(v) => {
+                    let code = self.expr(v);
+                    let ret = self.ret.clone().unwrap();
+                    let what = format!("the return type of '{}'", self.fname);
+                    let code = self.guard_wrap(&ret, code, v, &what);
+                    emit(out, depth, &format!("return {};", code));
+                }
+                None => {
+                    if self.in_main {
+                        emit(out, depth, "return 0;");
+                    } else {
+                        emit(out, depth, "return;");
+                    }
+                }
+            },
+
+            StmtKind::Call(expr) => {
+                let code = self.expr(expr);
+                emit(out, depth, &format!("(void){};", code));
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -468,5 +666,106 @@ main {
         ] {
             println!("{:<16} =>  {}", src, c_of(src));
         }
+    }
+
+    // Compile some statements inside main and return the C generated for them.
+    fn c_stmts(body: &str) -> String {
+        let src = r#"
+fun add(a: int, b: int) -> int { return a + b }
+fun greet(who: text) { output <- "hi " ++ who }
+main {
+BODY
+}
+"#
+        .replace("BODY", body);
+        let tokens = Lexer::new(&src).tokenize().unwrap();
+        let program = Parser::new(tokens).parse_program().unwrap();
+        Checker::new().check_program(&program).unwrap();
+        let mut g = CGen::new(&program);
+        let mut out = String::new();
+        g.block(program.main.as_ref().unwrap(), 0, &mut out);
+        out
+    }
+
+    #[test]
+    fn declarations_and_assignments() {
+        let c = c_stmts("fix pi = 3.5\nset n: int[0..9] = 4\nn = n + 1");
+        assert!(c.contains("const mz_float v_pi = 3.5;"));
+        assert!(c.contains("mz_int v_n = INT64_C(4);")); // 4 was checked at compile time
+        assert!(!c.contains("const mz_int v_n")); // set is changeable
+        // n + 1 is only known at runtime, so the assignment gets a runtime guard
+        assert!(c.contains("v_n = mz_guard_int(mz_add(v_n, INT64_C(1), "));
+        assert!(c.contains(r#"INT64_C(0), INT64_C(9), "int[0..9]", "the type of 'n'""#));
+    }
+
+    #[test]
+    fn input_and_output() {
+        let c = c_stmts(
+            "input age: int[0..120] <- \"Age? \"\noutput <- \"You are \" ++ str(age)\noutput <- age\noutput <- yes",
+        );
+        assert!(c.contains(
+            r#"const mz_int v_age = mz_input_int("Age? ", INT64_C(0), INT64_C(120), "int[0..120]");"#
+        ));
+        assert!(c.contains(r#"mz_print(mz_concat("You are ", mz_str_int(v_age)));"#));
+        assert!(c.contains("mz_print(mz_str_int(v_age));"));
+        assert!(c.contains("mz_print(mz_str_bool(true));"));
+
+        let c = c_stmts(
+            r#"input h: float[0.0..1.0] <- "H? "
+input w: text[1..5] <- "W? "
+input k: bool <- "K? ""#,
+        );
+        assert!(c.contains(
+            r#"const mz_float v_h = mz_input_float("H? ", 0.0, 1.0, "float[0.0..1.0]");"#
+        ));
+        assert!(c.contains(
+            r#"const mz_text v_w = mz_input_text("W? ", INT64_C(1), INT64_C(5), "text[1..5]");"#
+        ));
+        assert!(c.contains(r#"const mz_bool v_k = mz_input_bool("K? ");"#));
+    }
+
+    #[test]
+    fn control_flow() {
+        let c = c_stmts(
+            "set n = 0\nwhile n < 3 {\n n = n + 1\n}\nif n == 3 { output <- \"three\" } else { output <- \"other\" }",
+        );
+        assert!(c.contains("while ((v_n < INT64_C(3))) {"));
+        assert!(c.contains("    v_n = mz_add(v_n, INT64_C(1), ")); // indented inside the loop
+        assert!(c.contains("if ((v_n == INT64_C(3))) {"));
+        assert!(c.contains("} else {"));
+        assert!(c.contains(r#"mz_print("three");"#));
+    }
+
+    #[test]
+    fn call_statements() {
+        let c = c_stmts("greet(\"x\")\nadd(1, 2)");
+        assert!(c.contains(r#"(void)f_greet("x");"#));
+        assert!(c.contains("(void)f_add(INT64_C(1), INT64_C(2));"));
+    }
+
+    #[test]
+    fn sibling_blocks_may_reuse_names() {
+        let c = c_stmts("if yes { fix a = 1 } else { fix a = 2 }");
+        assert!(c.contains("const mz_int v_a = INT64_C(1);"));
+        assert!(c.contains("const mz_int v_a = INT64_C(2);"));
+    }
+
+    // Prints the generated C: cargo test show_generated_statements -- --nocapture
+    #[test]
+    fn show_generated_statements() {
+        let c = c_stmts(
+            r#"input age: int[0..120] <- "Age? "
+set total = age * 2
+while total > 100 {
+    total = total - 50
+}
+if 18 <= age <= 65 {
+    output <- "Working age"
+} else {
+    output <- "Not working age"
+}
+greet("friend")"#,
+        );
+        println!("{}", c);
     }
 }

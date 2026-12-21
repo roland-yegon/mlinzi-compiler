@@ -324,8 +324,9 @@ impl Checker {
         self.scopes.pop();
     }
 
+    // Names can't be reused while an earlier one is still in scope (no shadowing).
     fn declared_here(&self, name: &str) -> bool {
-        self.scopes.last().is_some_and(|s| s.contains_key(name))
+        self.scopes.iter().any(|s| s.contains_key(name))
     }
 
     fn expect_bool(&self, cond: &Expr, what: &str) -> Result<(), String> {
@@ -550,6 +551,12 @@ impl Checker {
 
             self.push_scope();
             for (param, ty) in f.params.iter().zip(&sig.params) {
+                if self.declared_here(&param.name) {
+                    return Err(format!(
+                        "line {}, col {}: parameter '{}' reuses the name of a global variable",
+                        f.line, f.col, param.name
+                    ));
+                }
                 self.declare(&param.name, ty.clone(), false); // parameters are locked
             }
             for st in &f.body {
@@ -1071,5 +1078,14 @@ main {
         } else {
             panic!("expected a binary expression");
         }
+    }
+
+    #[test]
+    fn names_cannot_be_reused() {
+        // n already exists outside the block
+        assert!(check_stmts("if ok { fix n = 1 }", None).is_err());
+        // sibling blocks are fine, the first one is gone by then
+        assert!(check_stmts("if ok { fix fresh = 1 }\nif ok { fix fresh = 2 }", None).is_ok());
+        assert!(check_program_src("set g = 1\nfun f(g: int) { }\nmain { }").is_err());
     }
 }
