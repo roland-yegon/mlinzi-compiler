@@ -1,0 +1,10 @@
+// Text guards limit the length: between 1 and 20 characters.
+
+fun shout(message: text) -> text {
+    return message ++ "!"
+}
+
+main {
+    input name: text[1..20] <- "What's your name? "
+    output <- shout("Hello, " ++ name)
+}

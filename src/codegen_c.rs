@@ -2,6 +2,8 @@ use crate::ast::*;
 use crate::checker::{Base, FuncSig, Ty, const_value, resolve_type, ty_string};
 use std::collections::HashMap;
 
+const RUNTIME: &str = include_str!("runtime.h");
+
 // Generates C code. The checker must have run first: it records every
 // expression's type on the tree, and this file reads those types.
 pub struct CGen {
@@ -537,12 +539,104 @@ impl CGen {
     }
 }
 
+impl CGen {
+    // `static mz_int f_add(mz_int v_a, mz_int v_b)`
+    fn header(&self, f: &Function) -> String {
+        let sig = self.functions.get(&f.name).unwrap();
+        let ret = match &sig.ret {
+            Some(t) => c_type(t.base),
+            None => "void",
+        };
+        let params: Vec<String> = f
+            .params
+            .iter()
+            .zip(&sig.params)
+            .map(|(p, t)| format!("{} {}", c_type(t.base), var_name(&p.name)))
+            .collect();
+        let params = if params.is_empty() {
+            "void".to_string()
+        } else {
+            params.join(", ")
+        };
+        format!("static {} {}({})", ret, func_name(&f.name), params)
+    }
+
+    fn function(&mut self, f: &Function, out: &mut String) {
+        let sig = self.functions.get(&f.name).cloned().unwrap();
+        self.ret = sig.ret.clone();
+        self.fname = f.name.clone();
+        self.in_main = false;
+
+        out.push_str(&format!("{} {{\n", self.header(f)));
+        self.push_scope();
+        for (p, t) in f.params.iter().zip(&sig.params) {
+            self.declare(&p.name, t.clone());
+        }
+        for st in &f.body {
+            self.stmt(st, 1, out);
+        }
+        self.pop_scope();
+        out.push_str("}\n\n");
+    }
+
+    // The complete C file for a checked program.
+    pub fn program(&mut self, prog: &Program) -> String {
+        let mut out = String::new();
+        out.push_str(RUNTIME);
+        out.push_str("\n/* ---------- your program ---------- */\n\n");
+
+        // Globals: declared at file level, filled in at the start of main.
+        let mut init = String::new();
+        for g in &prog.globals {
+            if let StmtKind::Fix { name, ty, value } | StmtKind::Set { name, ty, value } = &g.kind {
+                let var_ty = CGen::var_type(ty, value);
+                let code = self.expr(value);
+                let what = format!("the type of '{}'", name);
+                let code = self.guard_wrap(&var_ty, code, value, &what);
+                out.push_str(&format!(
+                    "static {} {};\n",
+                    c_type(var_ty.base),
+                    var_name(name)
+                ));
+                emit(&mut init, 1, &format!("{} = {};", var_name(name), code));
+                self.declare(name, var_ty);
+            }
+        }
+        out.push('\n');
+
+        // Prototypes first, so the order of your functions never matters.
+        for f in &prog.functions {
+            out.push_str(&format!("{};\n", self.header(f)));
+        }
+        out.push('\n');
+
+        for f in &prog.functions {
+            self.function(f, &mut out);
+        }
+
+        self.ret = None;
+        self.in_main = true;
+        self.fname = "main".to_string();
+        out.push_str("int main(void) {\n");
+        out.push_str(&init);
+        if let Some(body) = &prog.main {
+            self.block(body, 1, &mut out);
+        }
+        emit(&mut out, 1, "return 0;");
+        out.push_str("}\n");
+        out
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::checker::Checker;
     use crate::lexer::Lexer;
     use crate::parser::Parser;
+    use std::io::Write;
+    use std::process::{Command, Stdio};
+    use std::sync::atomic::{AtomicUsize, Ordering};
 
     // Compile `expr` inside a small program and return the C generated for it.
     fn c_of(expr: &str) -> String {
@@ -767,5 +861,170 @@ if 18 <= age <= 65 {
 greet("friend")"#,
         );
         println!("{}", c);
+    }
+
+    struct Run {
+        stdout: String,
+        stderr: String,
+        ok: bool,
+    }
+
+    // The real thing: compile a program all the way, run it, collect what it printed.
+    fn run_program(src: &str, input: &str) -> Run {
+        static COUNTER: AtomicUsize = AtomicUsize::new(0);
+        let tokens = Lexer::new(src).tokenize().unwrap();
+        let program = Parser::new(tokens).parse_program().unwrap();
+        Checker::new().check_program(&program).unwrap();
+        let c = CGen::new(&program).program(&program);
+
+        let id = format!(
+            "mlz_test_{}_{}",
+            std::process::id(),
+            COUNTER.fetch_add(1, Ordering::SeqCst)
+        );
+        let c_path = std::env::temp_dir().join(format!("{}.c", id));
+        let exe_path = std::env::temp_dir().join(&id);
+        std::fs::write(&c_path, &c).unwrap();
+
+        let status = Command::new("gcc")
+            .args(["-O2", "-w", "-o"])
+            .arg(&exe_path)
+            .arg(&c_path)
+            .arg("-lm")
+            .status()
+            .expect("these tests need gcc");
+        assert!(status.success(), "gcc rejected the generated C:\n{}", c);
+
+        let mut child = Command::new(&exe_path)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let _ = child.stdin.take().unwrap().write_all(input.as_bytes());
+        let out = child.wait_with_output().unwrap();
+
+        let _ = std::fs::remove_file(&c_path);
+        let _ = std::fs::remove_file(&exe_path);
+        Run {
+            stdout: String::from_utf8_lossy(&out.stdout).to_string(),
+            stderr: String::from_utf8_lossy(&out.stderr).to_string(),
+            ok: out.status.success(),
+        }
+    }
+
+    #[test]
+    fn whole_program_runs() {
+        let src = r#"
+fix pi = 3.14159
+
+fun percent(part: int[0..], whole: int[1..]) -> float[0.0..100.0] {
+    return float(part) / float(whole) * 100.0
+}
+
+main {
+    input got: int[0..] <- "Questions right? "
+    input total: int[1..] <- "Out of? "
+    output <- "Score: " ++ str(percent(got, total)) ++ "%"
+    output <- "pi is " ++ str(pi)
+}
+"#;
+        let run = run_program(src, "7\n8\n");
+        assert!(run.ok);
+        assert_eq!(
+            run.stdout,
+            "Questions right? Out of? Score: 87.5%\npi is 3.14159\n"
+        );
+    }
+
+    #[test]
+    fn bad_input_is_rejected_by_the_type() {
+        let src = r#"
+main {
+    input age: int[0..120] <- "Age? "
+    output <- "You are " ++ str(age)
+}
+"#;
+        let run = run_program(src, "abc\n200\n30\n");
+        assert!(run.ok);
+        assert_eq!(
+            run.stdout,
+            "Age?   Please type a whole number.\nAge?   200 doesn't fit int[0..120]. Try again.\nAge? You are 30\n"
+        );
+    }
+
+    #[test]
+    fn runtime_guard_failure_stops_the_program() {
+        let src = r#"
+fun half(w: int[1..]) -> int { return w div 2 }
+main {
+    input n: int <- "n? "
+    output <- str(half(n))
+}
+"#;
+        let run = run_program(src, "0\n");
+        assert!(!run.ok);
+        assert!(
+            run.stderr
+                .contains("0 doesn't fit int[1..], parameter 1 of 'half'")
+        );
+    }
+
+    #[test]
+    fn recursion_globals_and_loops() {
+        let src = r#"
+set calls = 0
+
+fun fact(n: int[0..20]) -> int {
+    calls = calls + 1
+    if n <= 1 { return 1 } else { return n * fact(n - 1) }
+}
+
+main {
+    output <- str(fact(5))
+    output <- str(calls)
+    set i = 0
+    while i < 3 {
+        output <- "i=" ++ str(i)
+        i = i + 1
+    }
+}
+"#;
+        let run = run_program(src, "");
+        assert!(run.ok);
+        assert_eq!(run.stdout, "120\n5\ni=0\ni=1\ni=2\n");
+    }
+
+    #[test]
+    fn evaluation_order_is_left_to_right() {
+        let src = r#"
+fun say(t: text) -> int {
+    output <- t
+    return 1
+}
+fun add(a: int, b: int) -> int { return a + b }
+main {
+    output <- str(add(say("first"), say("second")))
+}
+"#;
+        let run = run_program(src, "");
+        assert_eq!(run.stdout, "first\nsecond\n2\n");
+    }
+
+    #[test]
+    fn operators_end_to_end() {
+        let src = r#"
+main {
+    set n = 5
+    if 1 <= n <= 10 { output <- "in range" } else { output <- "out" }
+    output <- str(7 / 2)
+    output <- str(7 div 2)
+    output <- str(2 ^ 10)
+    output <- "ab" ++ "cd"
+    output <- str(n == 5)
+}
+"#;
+        let run = run_program(src, "");
+        assert_eq!(run.stdout, "in range\n3.5\n3\n1024\nabcd\nyes\n");
     }
 }

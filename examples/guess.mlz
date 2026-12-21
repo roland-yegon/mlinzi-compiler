@@ -1,0 +1,21 @@
+// A number guessing game. The secret is fixed because Mlinzi has no
+// random numbers yet.
+
+fix secret = 42
+
+main {
+    set tries = 0
+    set found = no
+    while not found {
+        input guess: int[1..100] <- "Guess the number (1 to 100)? "
+        tries = tries + 1
+        if guess < secret {
+            output <- "Too low."
+        } else if guess > secret {
+            output <- "Too high."
+        } else {
+            found = yes
+        }
+    }
+    output <- "You got it in " ++ str(tries) ++ " tries!"
+}

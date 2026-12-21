@@ -1,1 +1,4 @@
 /target
+/examples/*
+!/examples/*.mlz
+!/examples/errors/

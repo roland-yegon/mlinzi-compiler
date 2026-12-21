@@ -1,0 +1,4 @@
+main {
+    fix total = 10
+    output <- "Total: " ++ total
+}

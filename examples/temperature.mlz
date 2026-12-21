@@ -1,0 +1,10 @@
+// Nothing can be colder than absolute zero, and the guard says so.
+
+fun to_fahrenheit(c: float[-273.15..]) -> float {
+    return c * 9.0 / 5.0 + 32.0
+}
+
+main {
+    input celsius: float[-273.15..] <- "Temperature in Celsius? "
+    output <- str(celsius) ++ " C is " ++ str(to_fahrenheit(celsius)) ++ " F"
+}
