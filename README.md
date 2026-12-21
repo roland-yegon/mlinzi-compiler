@@ -120,6 +120,27 @@ source.mlz -> lexer -> parser -> checker -> C generator -> gcc -> executable
 | `src/runtime.h` | the C runtime every program includes: guards, safe arithmetic, text, input |
 | `src/main.rs` | the command-line driver |
 
+## Examples
+
+The `examples/` folder has runnable programs:
+
+| Program | Shows |
+|---|---|
+| `factorial.mlz` | recursion, and a guard that makes overflow impossible |
+| `fizzbuzz.mlz` | loops, `mod`, `else if` chains |
+| `temperature.mlz` | floats and an open-ended guard with a negative bound |
+| `greet.mlz` | text guards and functions that return text |
+| `guess.mlz` | globals, `bool`, and a loop that runs until it's satisfied |
+| `percent.mlz` | guards on parameters and return types |
+
+`examples/errors/` holds programs that are **supposed to be rejected**, so you can see the compiler's messages:
+
+```
+./target/release/mlinzi examples/errors/bad_guard.mlz
+```
+
+For the reasoning behind the language, read [docs/DESIGN.md](docs/DESIGN.md).
+
 ## Tests
 
 ```
