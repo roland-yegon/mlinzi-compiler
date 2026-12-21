@@ -1,5 +1,6 @@
 mod ast;
 mod checker;
+mod codegen_c;
 mod lexer;
 mod parser;
 
